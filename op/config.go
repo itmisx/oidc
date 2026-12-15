@@ -19,13 +19,16 @@ type Config struct {
 	Endpoints Endpoints
 	// Clients 是 OP 信任的 RP 注册信息。真实业务通常从数据库加载后传入。
 	Clients []Client
-	// CodeStore 留空时每个 Provider 独立保存授权码。跨进程部署时注入共享存储。
+	// CodeStore 默认使用单机内存，每个 Provider 独立保存授权码。
+	// 多实例部署需共享存储并保证 Take 原子消费，否则跨实例换码会返回 invalid_grant。
 	CodeStore AuthorizationCodeStore
-	// AccessTokenStore 允许多个实例查询同一份授权记录，默认使用进程内存。
+	// AccessTokenStore 默认使用单机内存，进程重启后授权记录丢失。
+	// 多实例部署需共享存储，否则其他实例处理 UserInfo 时会返回 invalid_token。
 	AccessTokenStore AccessTokenStore
 	// UserInfo 根据已验证的授权记录查询资料。未配置时只返回 sub。
 	UserInfo func(context.Context, AccessGrant) (oidc.UserInfo, error)
 	// SigningKey 用于 RS256 签名。留空时生成当前实例专用的临时密钥。
+	// 同一 Issuer 的所有实例应加载相同的持久化密钥，确保 JWKS 与签名匹配。
 	SigningKey *rsa.PrivateKey
 	// Authenticate 在授权请求通过协议校验后负责确认当前用户。
 	// 业务系统可以在这里复用自己的 Session、登录态或认证服务。

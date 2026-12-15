@@ -47,7 +47,26 @@ func simulateOIDC() error {
 				RedirectURIs:  []string{redirectURI},
 				AllowedScopes: []string{"profile", "email"},
 			}},
-			// 真实业务根据 grant.Subject 查询数据库，SDK 按本次批准的 scope 过滤字段。
+			// Authenticate：/authorize 校验请求后，调用业务系统确认当前用户。
+			// 示例假设用户已经登录，实际接入时应从请求对应的登录态取得稳定的用户标识。
+			Authenticate: func(*http.Request) (string, error) {
+				fmt.Println("⑦ [OP] 业务认证回调确认用户 user-001")
+				return "user-001", nil
+			},
+
+			// 示例使用默认的单机内存存储。两个字段留空时，每个 Provider 也会各自创建一份，
+			// 进程重启后记录丢失。分布式部署需为以下两项注入共享存储（如 Redis），
+			// 并为同一 Issuer 的所有实例配置相同的持久化 SigningKey。
+
+			// CodeStore：/authorize 用 Save 保存授权记录，/token 用 Take 原子取出并删除。
+			// 授权码有效期为 60 秒，只能成功兑换一次。
+			CodeStore: op.NewMemoryCodeStore(),
+
+			// AccessTokenStore：/token 以访问令牌摘要为键保存授权记录，/userinfo 可重复查询。
+			AccessTokenStore: op.NewMemoryAccessTokenStore(),
+
+			// UserInfo：/userinfo 验证访问令牌后，按 grant.Subject 查询用户资料。
+			// SDK 按本次批准的 scope 过滤字段；仅申请 openid 时直接返回 sub，跳过此回调。
 			UserInfo: func(ctx context.Context, grant op.AccessGrant) (oidc.UserInfo, error) {
 				verified := true
 				return oidc.UserInfo{
@@ -58,17 +77,13 @@ func simulateOIDC() error {
 					EmailVerified:     &verified,
 				}, nil
 			},
-			Authenticate: func(*http.Request) (string, error) {
-				fmt.Println("⑦ [OP] 业务认证回调确认用户 user-001")
-				return "user-001", nil
-			},
 		})
 		if err != nil {
 			opReady <- fmt.Errorf("OP 初始化失败：%w", err)
 			return
 		}
 
-		// 所有协议端点由同一个 Provider 处理，使用 SDK 默认的签名密钥和内存存储。
+		// 所有协议端点由同一个 Provider 处理，使用 SDK 自动生成的临时签名密钥。
 		fmt.Println("② [OP] 注册协议路由")
 		for _, route := range provider.Routes() {
 			fmt.Printf("  [OP] 注册 %s %s\n", route.Method, route.Path)

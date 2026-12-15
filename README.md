@@ -178,17 +178,44 @@ func finishLogin(ctx context.Context, client *rp.Client, code, verifier, nonce s
 
 ## 搭建认证中心
 
-在已有的 Gin 项目中导入 `github.com/itmisx/oidc/op` 和 `github.com/gin-gonic/gin`。下面的函数接收业务系统提供的身份查询函数，注册与上文匹配的订单系统。
+> [!IMPORTANT]
+> **默认存储仅适用于单机单实例。** 即使省略 `CodeStore` 和 `AccessTokenStore`，每个 Provider 也会创建独立的内存存储，进程重启后记录丢失。
+> 分布式部署时，同一 Issuer 的所有实例须接入同一套共享存储（例如 Redis），并配置相同的持久化 `SigningKey`。
+
+下面的 Gin 示例注册上文的订单系统。业务系统提供两个函数，`currentUser` 确认谁已登录，`lookupUser` 根据用户标识查询资料。两个存储分别负责保存授权码和访问令牌对应的记录。
 
 ```go
-func registerOIDC(r gin.IRoutes, currentUser func(*http.Request) (string, error)) error {
+import (
+    "context"
+    "net/http"
+
+    "github.com/gin-gonic/gin"
+    "github.com/itmisx/oidc"
+    "github.com/itmisx/oidc/op"
+)
+
+func registerOIDC(
+    r gin.IRoutes,
+    currentUser func(*http.Request) (string, error),
+    lookupUser func(context.Context, string) (oidc.UserInfo, error),
+) error {
     provider, err := op.NewProvider(op.Config{
         Issuer: "https://auth.example.com/oidc",
         Clients: []op.Client{{
-            ID:           "order-web",
-            RedirectURIs: []string{"https://order.example.com/callback"},
+            ID:            "order-web",
+            RedirectURIs:  []string{"https://order.example.com/callback"},
+            AllowedScopes: []string{"profile", "email"},
         }},
+        // /authorize 确认登录用户，返回稳定的用户标识 sub。
         Authenticate: currentUser,
+        // 默认单机内存。多实例需共享授权码，/token 必须原子取出并删除记录。
+        CodeStore: op.NewMemoryCodeStore(),
+        // 默认单机内存。多实例需共享访问令牌记录，供 /userinfo 在有效期内重复查询。
+        AccessTokenStore: op.NewMemoryAccessTokenStore(),
+        // 使用已验证的授权记录查询用户资料，SDK 按 scope 筛选返回字段。
+        UserInfo: func(ctx context.Context, grant op.AccessGrant) (oidc.UserInfo, error) {
+            return lookupUser(ctx, grant.Subject)
+        },
     })
     if err != nil {
         return err
@@ -202,7 +229,16 @@ func registerOIDC(r gin.IRoutes, currentUser func(*http.Request) (string, error)
 }
 ```
 
-`currentUser` 根据当前请求确认登录用户，返回稳定的用户标识。当前实现收到空标识或错误时会回调 `access_denied`。登录页面、未登录时的跳转与恢复、交互式授权确认由业务系统安排。
+### 四项配置如何串起一次登录
+
+| 配置 | 什么时候调用 | 默认行为与接入要求 |
+| --- | --- | --- |
+| [`Authenticate`](op/authorization.go) | `/authorize` 校验请求后，从业务登录态取得 `sub` | 未配置时返回 `temporarily_unavailable`。返回空标识或错误时，RP 收到 `access_denied` |
+| [`CodeStore`](op/code_store.go) | `/authorize` 调用 `Save`，`/token` 调用 `Take` | 默认使用内存，授权码有效期 60 秒。自定义存储须原子地取出并删除记录，确保并发换码只成功一次 |
+| [`AccessTokenStore`](op/access_token_store.go) | `/token` 调用 `Save`，`/userinfo` 根据令牌摘要调用 `Get` | 默认使用内存，访问令牌有效期 1 小时。读取后保留记录，允许重复获取资料 |
+| [`UserInfo`](op/userinfo.go) | `/userinfo` 验证令牌后，按 `grant.Subject` 查询已获授权的资料 | 只申请 `openid` 时直接返回 `sub`。为客户端配置 `profile` 或 `email` 时，必须提供此回调，否则初始化失败 |
+
+在[本地示例](examples/example.go)中，`Authenticate` 返回的 `user-001` 会先写入授权码记录，换码后再写入访问令牌记录。最终 `UserInfo` 收到的 `grant.Subject` 就是这个值。登录页面、未登录时的跳转与恢复、交互式授权确认由业务系统安排。
 
 使用标准库时，将上面的注册循环替换为：
 
@@ -255,7 +291,13 @@ for _, route := range provider.Routes() {
 
 **多实例部署要配置什么？**
 
-默认签名密钥和内存记录只在当前实例生命周期内有效。同一签发方的实例应使用一致的客户端配置和 `SigningKey`，并注入共享的 `CodeStore` 与 `AccessTokenStore`。授权码需要原子取出并删除，访问令牌在有效期内可以重复查询。[授权码存储接口](op/code_store.go) · [访问令牌存储接口](op/access_token_store.go)
+即使两个进程运行在同一台机器上，也各自拥有独立内存。假设负载均衡把连续两次请求分别发给实例 A 和 B：
+
+| 请求如何分配 | 使用默认配置时的结果 | 多实例配置 |
+| --- | --- | --- |
+| A 签发授权码，B 处理换码 | B 查不到授权码，返回 `invalid_grant` | 实现共享的 [CodeStore](op/code_store.go)，保证 `Take` 原子取出并删除 |
+| A 签发访问令牌，B 处理 UserInfo | B 查不到授权记录，返回 HTTP 401 `invalid_token` | 实现共享的 [AccessTokenStore](op/access_token_store.go)，按 `ExpiresAt` 设置过期时间 |
+| A 签发 ID Token，B 提供 JWKS | 两个实例各自生成临时密钥，RP 找不到匹配的公钥 | 在所有实例加载同一把持久化签名密钥，并保持客户端注册配置一致 |
 
 **目前支持哪些流程？**
 
