@@ -3,6 +3,7 @@ package op
 import (
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"net/http"
 	"net/url"
 	"slices"
@@ -74,6 +75,21 @@ func (p *Provider) serveAuthorization(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	subject, err := p.authenticate(r)
+	if errors.Is(err, ErrLoginRequired) {
+		// 静默授权不能展示登录页。没有配置登录页时也交给 RP 处理。
+		if p.loginURL == nil || query.Get("prompt") == "none" {
+			fail(oidc.CodeLoginRequired)
+			return
+		}
+		// 只信任配置中的 OP 地址。保留原始授权参数，登录后重新执行全部校验。
+		// 每次请求复制登录地址，避免不同浏览器的 return_url 相互覆盖。
+		login := *p.loginURL
+		params := login.Query()
+		params.Set("return_url", p.paths.origin+p.paths.Authorization+"?"+r.URL.RawQuery)
+		login.RawQuery = params.Encode()
+		http.Redirect(w, r, login.String(), http.StatusFound)
+		return
+	}
 	if err != nil || subject == "" {
 		fail(oidc.CodeAccessDenied)
 		return
@@ -101,6 +117,10 @@ func (p *Provider) serveAuthorization(w http.ResponseWriter, r *http.Request) {
 }
 
 func validateAuthorization(query url.Values, client Client) oidc.ErrorCode {
+	// OIDC 不允许将静默授权 none 与其他交互选项同时使用。
+	if prompt := query.Get("prompt"); prompt != "none" && slices.Contains(strings.Fields(prompt), "none") {
+		return oidc.CodeInvalidRequest
+	}
 	// 授权码流程允许 RP 省略 nonce（OIDC Core 3.1.2.1），例如 Grafana Generic OAuth。
 	// 本 SDK 仍要求 state，供 RP 在回调时关联登录请求。
 	if query.Get("state") == "" || query.Get("response_type") == "" {

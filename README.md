@@ -36,7 +36,7 @@ go run ./examples
 
 每次运行的端口会变化。想观察权限如何影响结果，可以把示例中 `rp.AuthorizationRequest` 的 `Scopes` 改为 `[]string{"openid", "profile"}` 再运行。第 ⑬ 步仍有姓名，邮箱会变为空字符串。
 
-> 示例用固定用户 `user-001` 模拟已登录状态，用局部变量保存一次登录的数据。真实应用需要接入自己的用户认证，并为每次登录分别保存和校验这些数据。
+> 示例用固定用户 `user-001` 模拟从未登录到登录成功的过程，用局部变量保存一次登录的数据。真实应用需要接入自己的用户认证，并为每次登录分别保存和校验这些数据。
 
 ## 看懂登录流程
 
@@ -66,10 +66,16 @@ sequenceDiagram
     RP-->>B: 显示「使用公司账号登录」入口
     B->>RP: GET /login 用户点击登录
     RP->>RP: 生成并保存 state、nonce、verifier，构造授权 URL
-    RP-->>B: 第一次 302，跳转到 OP 的 /oidc/authorize
+    RP-->>B: 302，跳转到 OP 的 /oidc/authorize
     B->>OP: GET /oidc/authorize，携带授权参数
-    OP->>OP: 校验客户端和回调地址，确认用户身份及授权
-    OP-->>B: 第二次 302，跳转到 RP 的 /callback
+    OP->>OP: 校验授权请求，调用 Authenticate
+    opt 用户未登录且允许交互，已配置 LoginURL
+        OP-->>B: 302 跳转到登录页，携带 return_url
+        B->>B: 在业务登录页完成登录
+        B->>OP: 返回原 /oidc/authorize，保留授权参数
+        OP->>OP: 重新校验请求并确认登录身份
+    end
+    OP-->>B: 302，跳转到 RP 的 /callback
     B->>RP: GET /callback?code=…&state=…
     RP->>RP: 核对 state
     RP->>OP: POST /oidc/token，提交 code 和 verifier
@@ -88,7 +94,7 @@ sequenceDiagram
     RP-->>B: 返回登录成功结果
 ```
 
-**对照本地示例**：`example.go` 省略了订单页和 `/login`。第 ⑥ 步由模拟浏览器直接访问授权 URL，因此只会经历图中的第二次 302。第 ⑬ 步打印用户资料后，回调返回 HTTP 204，实际业务中的登录状态由订单系统建立。
+**对照本地示例**：`example.go` 省略了订单页和 RP 的登录入口。第 ⑥ 步由模拟浏览器直接访问授权 URL，随后经过认证中心的 `/login`，再返回授权端点。第 ⑬ 步打印用户资料后，回调返回 HTTP 204，实际业务中的登录状态由订单系统建立。
 
 | 拿到的值 | 谁使用 | 用来做什么 |
 | --- | --- | --- |
@@ -206,6 +212,8 @@ func registerOIDC(
             RedirectURIs:  []string{"https://order.example.com/callback"},
             AllowedScopes: []string{"profile", "email"},
         }},
+        // 未登录时 currentUser 返回 "", op.ErrLoginRequired，SDK 引导浏览器去登录。
+        LoginURL: "https://example.com/login",
         // /authorize 确认登录用户，返回稳定的用户标识 sub。
         Authenticate: currentUser,
         // 默认单机内存。多实例需共享授权码，/token 必须原子取出并删除记录。
@@ -233,12 +241,22 @@ func registerOIDC(
 
 | 配置 | 什么时候调用 | 默认行为与接入要求 |
 | --- | --- | --- |
-| [`Authenticate`](op/authorization.go) | `/authorize` 校验请求后，从业务登录态取得 `sub` | 未配置时返回 `temporarily_unavailable`。返回空标识或错误时，RP 收到 `access_denied` |
+| [`Authenticate`](op/authorization.go) | `/authorize` 校验请求后，从业务登录态取得 `sub` | 未配置时返回 `temporarily_unavailable`。返回 `op.ErrLoginRequired` 时按下文处理，其他错误或空标识返回 `access_denied` |
 | [`CodeStore`](op/code_store.go) | `/authorize` 调用 `Save`，`/token` 调用 `Take` | 默认使用内存，授权码有效期 60 秒。自定义存储须原子地取出并删除记录，确保并发换码只成功一次 |
 | [`AccessTokenStore`](op/access_token_store.go) | `/token` 调用 `Save`，`/userinfo` 根据令牌摘要调用 `Get` | 默认使用内存，访问令牌有效期 1 小时。读取后保留记录，允许重复获取资料 |
 | [`UserInfo`](op/userinfo.go) | `/userinfo` 验证令牌后，按 `grant.Subject` 查询已获授权的资料 | 只申请 `openid` 时直接返回 `sub`。为客户端配置 `profile` 或 `email` 时，必须提供此回调，否则初始化失败 |
 
-在[本地示例](examples/example.go)中，`Authenticate` 返回的 `user-001` 会先写入授权码记录，换码后再写入访问令牌记录。最终 `UserInfo` 收到的 `grant.Subject` 就是这个值。登录页面、未登录时的跳转与恢复、交互式授权确认由业务系统安排。
+在[本地示例](examples/example.go)中，`Authenticate` 返回的 `user-001` 会先写入授权码记录，换码后再写入访问令牌记录。最终 `UserInfo` 收到的 `grant.Subject` 就是这个值。
+
+### 未登录时如何跳转到登录页
+
+当 `Authenticate` 返回 `"", op.ErrLoginRequired` 时，SDK 会 302 跳到 `LoginURL`，并在查询参数 `return_url` 中携带完整的 OP 授权地址。登录页可以与 OP 跨域。请使用完整的 HTTPS 地址，已有查询参数会保留，`return_url` 由 SDK 填写。
+
+1. 登录页读取并解析 `return_url`，严格核对协议、主机（含端口）和路径与预先配置的 OP 授权端点一致，拒绝含用户信息或片段的地址。不要直接跳转到任意传入的网址。
+2. 业务系统完成登录，确保浏览器再次访问 OP 时，`Authenticate` 能识别当前用户。跨域登录页自己的 `sessionStorage` 不会自动随跳转发送给 OP。不要把会话凭证拼进 URL。
+3. 浏览器返回校验后的 `return_url`，保留原查询参数。OP 重新检查请求和登录状态，成功后才将授权码发往 RP 的 `redirect_uri`。
+
+未配置 `LoginURL` 或请求指定 `prompt=none` 时，未登录会向 RP 回传 `error=login_required` 和原始 `state`。明确拒绝授权可返回 `oidc.CodeAccessDenied`，不会进入登录页。
 
 使用标准库时，将上面的注册循环替换为：
 

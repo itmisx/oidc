@@ -12,6 +12,9 @@ import (
 	"github.com/itmisx/oidc"
 )
 
+// ErrLoginRequired 由 Authenticate 返回，表示需要用户先登录，再继续授权。
+const ErrLoginRequired = oidc.CodeLoginRequired
+
 // Config 保存 OP 的对外地址，避免请求中的 Host 头改变发布的身份。
 type Config struct {
 	// Issuer 可包含部署前缀，例如 https://auth.example.com/oidc。
@@ -30,8 +33,12 @@ type Config struct {
 	// SigningKey 用于 RS256 签名。留空时生成当前实例专用的临时密钥。
 	// 同一 Issuer 的所有实例应加载相同的持久化密钥，确保 JWKS 与签名匹配。
 	SigningKey *rsa.PrivateKey
+	// LoginURL 是业务登录页的完整 HTTPS 地址，可与 Issuer 跨域。
+	// SDK 会追加 return_url，登录成功后由业务校验并跳回原授权端点。
+	// 留空时 ErrLoginRequired 会作为 login_required 回传给 RP。
+	LoginURL string
 	// Authenticate 在授权请求通过协议校验后负责确认当前用户。
-	// 业务系统可以在这里复用自己的 Session、登录态或认证服务。
+	// 未登录时返回 "", op.ErrLoginRequired。其他错误或空标识仍表示拒绝授权。
 	Authenticate func(*http.Request) (string, error)
 }
 

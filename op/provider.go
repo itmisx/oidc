@@ -25,6 +25,7 @@ type Provider struct {
 	paths        resolvedPaths
 	document     []byte
 	clients      map[string]Client
+	loginURL     *url.URL
 	authenticate func(*http.Request) (string, error)
 	codeStore    AuthorizationCodeStore
 }
@@ -35,6 +36,18 @@ func NewProvider(config Config) (*Provider, error) {
 	paths, err := config.resolvePaths()
 	if err != nil {
 		return nil, err
+	}
+	var loginURL *url.URL
+	if config.LoginURL != "" {
+		loginURL, err = url.Parse(config.LoginURL)
+		if err != nil || loginURL.Scheme != "https" || loginURL.Hostname() == "" ||
+			loginURL.User != nil || strings.ContainsAny(config.LoginURL, "# \t\r\n") {
+			return nil, fmt.Errorf("%w: invalid HTTPS login URL", oidc.ErrInvalidRequest)
+		}
+		params, err := url.ParseQuery(loginURL.RawQuery)
+		if err != nil || params.Has("return_url") {
+			return nil, fmt.Errorf("%w: invalid login URL query or reserved return_url", oidc.ErrInvalidRequest)
+		}
 	}
 	// 路由已包含 Issuer 的路径前缀，只需补上协议和主机名。
 	metadata := oidc.ProviderMetadata{
@@ -111,6 +124,7 @@ func NewProvider(config Config) (*Provider, error) {
 		return nil, err
 	}
 	provider := &Provider{
+		loginURL:     loginURL,
 		accessTokens: config.AccessTokenStore,
 		userInfo:     config.UserInfo,
 		keyID:        keyID,

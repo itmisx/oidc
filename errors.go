@@ -32,6 +32,7 @@ const (
 	CodeTemporarilyUnavailable ErrorCode = "temporarily_unavailable"
 
 	// 授权回调错误。
+	CodeLoginRequired           ErrorCode = "login_required"
 	CodeAccessDenied            ErrorCode = "access_denied"
 	CodeUnsupportedResponseType ErrorCode = "unsupported_response_type"
 

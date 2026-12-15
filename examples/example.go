@@ -11,6 +11,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"time"
 
 	"github.com/itmisx/oidc"
@@ -32,6 +33,8 @@ func simulateOIDC() error {
 	defer server.Close()
 	issuer := server.URL + "/oidc" // 身份提供方（OP）的地址
 	redirectURI := server.URL + "/callback"
+	// 仅模拟一个浏览器的一次登录。真实系统必须按用户会话隔离登录状态。
+	var loggedIn atomic.Bool
 
 	// 通道只负责协调启动顺序和传递错误。RP 通过 HTTPS 获取 OP 的元数据。
 	opReady := make(chan error)
@@ -41,15 +44,20 @@ func simulateOIDC() error {
 		fmt.Println("① [OP] 初始化身份提供方，Issuer =", issuer)
 		// 业务系统预先注册 RP，并提供自己的用户认证逻辑。
 		provider, err := op.NewProvider(op.Config{
-			Issuer: issuer,
+			Issuer:   issuer,
+			LoginURL: server.URL + "/login",
 			Clients: []op.Client{{
 				ID:            "example-web",
 				RedirectURIs:  []string{redirectURI},
 				AllowedScopes: []string{"profile", "email"},
 			}},
 			// Authenticate：/authorize 校验请求后，调用业务系统确认当前用户。
-			// 示例假设用户已经登录，实际接入时应从请求对应的登录态取得稳定的用户标识。
+			// 首次未登录，通知 SDK 跳到 LoginURL。登录后浏览器会再次访问 /authorize。
 			Authenticate: func(*http.Request) (string, error) {
+				if !loggedIn.Load() {
+					fmt.Println("  [OP] 用户未登录，302 跳转到登录页")
+					return "", op.ErrLoginRequired
+				}
 				fmt.Println("⑦ [OP] 业务认证回调确认用户 user-001")
 				return "user-001", nil
 			},
@@ -141,6 +149,19 @@ func simulateOIDC() error {
 			rpDone <- fmt.Errorf("生成授权请求失败：%w", err)
 			return
 		}
+
+		// 模拟业务登录页。这里已知本次完整授权地址，可直接精确比较。
+		// 真实登录页必须校验返回地址并完成身份认证后才能继续。
+		mux.HandleFunc("GET /login", func(w http.ResponseWriter, r *http.Request) {
+			target := r.URL.Query().Get("return_url")
+			if target != authorizationURL {
+				http.Error(w, "invalid return_url", http.StatusBadRequest)
+				return
+			}
+			fmt.Println("  [登录页] 模拟 user-001 登录成功，302 返回原授权地址")
+			loggedIn.Store(true)
+			http.Redirect(w, r, target, http.StatusFound)
+		})
 
 		// 回调路由属于 RP。先核对 state，再处理授权结果。
 		mux.HandleFunc("GET /callback", func(w http.ResponseWriter, r *http.Request) {
