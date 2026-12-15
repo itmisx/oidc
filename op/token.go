@@ -92,7 +92,7 @@ func (p *Provider) serveToken(w http.ResponseWriter, r *http.Request) {
 		fail(http.StatusInternalServerError, oidc.CodeServerError)
 		return
 	}
-	if err != nil || !time.Now().Before(grant.ExpiresAt) || grant.Subject == "" || grant.Nonce == "" {
+	if err != nil || !time.Now().Before(grant.ExpiresAt) || grant.Subject == "" {
 		fail(http.StatusBadRequest, oidc.CodeInvalidGrant)
 		return
 	}
@@ -137,7 +137,8 @@ func (p *Provider) issueTokens(ctx context.Context, clientID string, grant Autho
 		Audience: []string{clientID},
 		IssuedAt: now.Unix(),
 		Expiry:   expires.Unix(),
-		Nonce:    grant.Nonce,
+		// 请求带 nonce 时原样签入 ID Token，省略时由 omitempty 跳过该声明。
+		Nonce: grant.Nonce,
 	}
 	idToken, err := p.signIDToken(claims)
 	if err != nil {

@@ -38,7 +38,7 @@ func (c *Client) AuthorizationURL(request AuthorizationRequest) (string, error) 
 		return "", fmt.Errorf("%w: state is required", oidc.ErrInvalidRequest)
 	}
 	if request.Nonce == "" {
-		return "", fmt.Errorf("%w: nonce is required for an OIDC request", oidc.ErrInvalidRequest)
+		return "", fmt.Errorf("%w: this RP requires a nonce", oidc.ErrInvalidRequest)
 	}
 
 	scopes := request.Scopes

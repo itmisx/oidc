@@ -101,8 +101,9 @@ func (p *Provider) serveAuthorization(w http.ResponseWriter, r *http.Request) {
 }
 
 func validateAuthorization(query url.Values, client Client) oidc.ErrorCode {
-	// 本 SDK 的授权码流程要求每次请求都带 state 和 nonce。
-	if query.Get("state") == "" || query.Get("nonce") == "" || query.Get("response_type") == "" {
+	// 授权码流程允许 RP 省略 nonce（OIDC Core 3.1.2.1），例如 Grafana Generic OAuth。
+	// 本 SDK 仍要求 state，供 RP 在回调时关联登录请求。
+	if query.Get("state") == "" || query.Get("response_type") == "" {
 		return oidc.CodeInvalidRequest
 	}
 	if query.Get("response_type") != "code" {
