@@ -1,0 +1,31 @@
+# Go 构建与调试产物
+/bin/
+/dist/
+/examples/examples
+/example
+*.exe
+*.test
+__debug_bin*
+
+# 测试覆盖率与性能分析
+/coverage/
+coverage.out
+coverage.html
+*.prof
+*.pprof
+
+# 本地 Go 工作区
+go.work
+go.work.sum
+
+# 本地环境配置
+.env
+.env.*
+!.env.example
+
+# 编辑器与操作系统
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
