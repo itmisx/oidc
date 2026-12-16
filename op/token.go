@@ -14,6 +14,8 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/itmisx/oidc"
@@ -139,6 +141,10 @@ func (p *Provider) issueTokens(ctx context.Context, clientID string, grant Autho
 		Expiry:   expires.Unix(),
 		// 请求带 nonce 时原样签入 ID Token，省略时由 omitempty 跳过该声明。
 		Nonce: grant.Nonce,
+	}
+	// 换码时再次核对授权范围和当前客户端配置。角色只进入已签名的 ID Token。
+	if slices.Contains(strings.Fields(grant.Scope), "roles") && slices.Contains(p.clients[clientID].AllowedScopes, "roles") {
+		claims.Roles = grant.Roles
 	}
 	idToken, err := p.signIDToken(claims)
 	if err != nil {

@@ -26,7 +26,7 @@ type Provider struct {
 	document     []byte
 	clients      map[string]Client
 	loginURL     *url.URL
-	authenticate func(*http.Request) (string, error)
+	authenticate func(*http.Request) (AuthenticationResult, error)
 	codeStore    AuthorizationCodeStore
 }
 
@@ -87,8 +87,15 @@ func NewProvider(config Config) (*Provider, error) {
 			if scope == "openid" {
 				continue
 			}
-			if config.UserInfo == nil || (scope != "profile" && scope != "email") {
-				return nil, fmt.Errorf("%w: scope %q requires a supported UserInfo source", oidc.ErrUnsupported, scope)
+			switch scope {
+			case "roles":
+				// 角色来自 Authenticate，单独申请 roles 无需配置 UserInfo。
+			case "profile", "email":
+				if config.UserInfo == nil {
+					return nil, fmt.Errorf("%w: scope %q requires UserInfo", oidc.ErrUnsupported, scope)
+				}
+			default:
+				return nil, fmt.Errorf("%w: unsupported scope %q", oidc.ErrUnsupported, scope)
 			}
 			if !slices.Contains(metadata.ScopesSupported, scope) {
 				metadata.ScopesSupported = append(metadata.ScopesSupported, scope)

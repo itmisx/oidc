@@ -22,19 +22,35 @@ go run ./examples
 
 示例自动启动一个本地 HTTPS 服务，用不同路由模拟认证中心和业务系统。Go 的 HTTP 客户端扮演浏览器，自动跟随重定向。无需准备证书、数据库或真实账号，运行结束后服务自动关闭。
 
-控制台会打印 13 个步骤。看到下面几行，就说明业务系统已验证用户身份并取到了对应的资料。
+控制台会依次打印 ① 到 ⑬。下面列出全部 13 个步骤，用省略号简写路由列表、Discovery 元数据和授权 URL 的查询参数。
 
 ```text
-⑨ [RP] 收到 Bearer Access Token，有效期 3600 秒，scope=openid profile email
+① [OP] 初始化身份提供方，Issuer = https://127.0.0.1:53538/oidc
+② [OP] 注册协议路由
+  …
+③ [RP] 根据预先配置的 Issuer 发起 Discovery 请求
+  [OP] 收到 GET /oidc/.well-known/openid-configuration
+④ [RP] Issuer 校验通过，已保存以下元数据
+  …
+⑤ [RP] 生成 state、nonce 和 PKCE 挑战值，保留 verifier 用于换码
+⑥ [RP] 引导浏览器访问 https://127.0.0.1:53538/oidc/authorize?…
+  [OP] 收到 GET /oidc/authorize
+  [OP] 用户未登录，302 跳转到登录页
+  [登录页] 模拟 user-001 登录成功，302 返回原授权地址
+  [OP] 收到 GET /oidc/authorize
+⑦ [OP] 业务认证回调确认用户 user-001
+⑧ [RP] state 校验通过，RP 后端向 Token 端点提交授权码和 verifier
+  [OP] 收到 POST /oidc/token
+⑨ [RP] 收到 Bearer Access Token，有效期 3600 秒，scope=openid profile email roles
 ⑩ [RP] 通过 Discovery 中的 jwks_uri 获取公钥，验证 ID Token
   [OP] 收到 GET /oidc/jwks
-⑪ [RP] 签名和声明校验通过，用户标识为 (iss=https://127.0.0.1:53538/oidc, sub=user-001)
+⑪ [RP] 签名和声明校验通过，用户标识为 (iss=https://127.0.0.1:53538/oidc, sub=user-001)，角色=[order_editor]
 ⑫ [RP] 使用 Access Token 请求 UserInfo，核对用户标识
   [OP] 收到 GET /oidc/userinfo
 ⑬ [RP] sub 一致，用户标识=user-001，姓名=张三，邮箱=zhangsan@example.com
 ```
 
-每次运行的端口会变化。想观察权限如何影响结果，可以把示例中 `rp.AuthorizationRequest` 的 `Scopes` 改为 `[]string{"openid", "profile"}` 再运行。第 ⑬ 步仍有姓名，邮箱会变为空字符串。
+每次运行的端口会变化。想观察权限如何影响结果，可以把示例中 `rp.AuthorizationRequest` 的 `Scopes` 改为 `[]string{"openid", "profile"}` 再运行。第 ⑪ 步角色变为 `[]`，第 ⑬ 步仍有姓名，邮箱会变为空字符串。
 
 > 示例用固定用户 `user-001` 模拟从未登录到登录成功的过程，用局部变量保存一次登录的数据。真实应用需要接入自己的用户认证，并为每次登录分别保存和校验这些数据。
 
@@ -202,7 +218,7 @@ import (
 
 func registerOIDC(
     r gin.IRoutes,
-    currentUser func(*http.Request) (string, error),
+    currentUser func(*http.Request) (op.AuthenticationResult, error),
     lookupUser func(context.Context, string) (oidc.UserInfo, error),
 ) error {
     provider, err := op.NewProvider(op.Config{
@@ -210,11 +226,11 @@ func registerOIDC(
         Clients: []op.Client{{
             ID:            "order-web",
             RedirectURIs:  []string{"https://order.example.com/callback"},
-            AllowedScopes: []string{"profile", "email"},
+            AllowedScopes: []string{"profile", "email", "roles"},
         }},
-        // 未登录时 currentUser 返回 "", op.ErrLoginRequired，SDK 引导浏览器去登录。
+        // 未登录时 currentUser 返回 op.AuthenticationResult{}, op.ErrLoginRequired，SDK 引导浏览器去登录。
         LoginURL: "https://example.com/login",
-        // /authorize 确认登录用户，返回稳定的用户标识 sub。
+        // /authorize 确认登录用户，返回稳定的用户标识 sub 和当前应用的角色。
         Authenticate: currentUser,
         // 默认单机内存。多实例需共享授权码，/token 必须原子取出并删除记录。
         CodeStore: op.NewMemoryCodeStore(),
@@ -241,7 +257,7 @@ func registerOIDC(
 
 | 配置 | 什么时候调用 | 默认行为与接入要求 |
 | --- | --- | --- |
-| [`Authenticate`](op/authorization.go) | `/authorize` 校验请求后，从业务登录态取得 `sub` | 未配置时返回 `temporarily_unavailable`。返回 `op.ErrLoginRequired` 时按下文处理，其他错误或空标识返回 `access_denied` |
+| [`Authenticate`](op/authorization.go) | `/authorize` 校验请求后，取得 `Subject` 和当前应用的可选 `Roles` | 未配置时返回 `temporarily_unavailable`。返回 `op.ErrLoginRequired` 时按下文处理，其他错误或空标识返回 `access_denied` |
 | [`CodeStore`](op/code_store.go) | `/authorize` 调用 `Save`，`/token` 调用 `Take` | 默认使用内存，授权码有效期 60 秒。自定义存储须原子地取出并删除记录，确保并发换码只成功一次 |
 | [`AccessTokenStore`](op/access_token_store.go) | `/token` 调用 `Save`，`/userinfo` 根据令牌摘要调用 `Get` | 默认使用内存，访问令牌有效期 1 小时。读取后保留记录，允许重复获取资料 |
 | [`UserInfo`](op/userinfo.go) | `/userinfo` 验证令牌后，按 `grant.Subject` 查询已获授权的资料 | 只申请 `openid` 时直接返回 `sub`。为客户端配置 `profile` 或 `email` 时，必须提供此回调，否则初始化失败 |
@@ -250,7 +266,7 @@ func registerOIDC(
 
 ### 未登录时如何跳转到登录页
 
-当 `Authenticate` 返回 `"", op.ErrLoginRequired` 时，SDK 会 302 跳到 `LoginURL`，并在查询参数 `return_url` 中携带完整的 OP 授权地址。登录页可以与 OP 跨域。请使用完整的 HTTPS 地址，已有查询参数会保留，`return_url` 由 SDK 填写。
+当 `Authenticate` 返回 `op.AuthenticationResult{}, op.ErrLoginRequired` 时，SDK 会 302 跳到 `LoginURL`，并在查询参数 `return_url` 中携带完整的 OP 授权地址。登录页可以与 OP 跨域。请使用完整的 HTTPS 地址，已有查询参数会保留，`return_url` 由 SDK 填写。
 
 1. 登录页读取并解析 `return_url`，严格核对协议、主机（含端口）和路径与预先配置的 OP 授权端点一致，拒绝含用户信息或片段的地址。不要直接跳转到任意传入的网址。
 2. 业务系统完成登录，确保浏览器再次访问 OP 时，`Authenticate` 能识别当前用户。跨域登录页自己的 `sessionStorage` 不会自动随跳转发送给 OP。不要把会话凭证拼进 URL。
@@ -279,6 +295,27 @@ for _, route := range provider.Routes() {
 | GET、POST | `/oidc/userinfo` | 根据访问令牌返回用户资料 |
 
 可以在 `op.Config` 中设置 `Endpoints: op.Endpoints{Token: "/access_token"}`。实际路由和 Discovery 中的地址都会使用 `/oidc/access_token`，前缀只填写在 Issuer 中。
+
+### 如何在 ID Token 中返回应用角色
+
+`roles` 是本库约定的扩展 Scope 和声明。OP 在目标客户端的 `AllowedScopes` 中允许 `"roles"`，RP 在授权时申请 `Scopes: []string{"openid", "roles"}`。只获取角色时无需配置 `UserInfo`。
+
+OP 的 `currentUser` 根据已登录用户和已校验的 `client_id` 查询角色。例如订单系统的认证结果可以是：
+
+```go
+return op.AuthenticationResult{
+    Subject: "user-001",
+    Roles:   []string{"order_editor"},
+}, nil
+```
+
+`/authorize` 将本次获准返回的角色快照保存到 `CodeStore`。`/token` 取出记录后将角色签入 ID Token。RP 在 `VerifyIDToken` 成功后读取 `claims.Roles`。`AccessTokenStore` 不保存角色，`/userinfo` 也不返回角色。
+
+- 未获准的客户端申请 `roles` 会收到 `invalid_scope`。未申请或角色为空时，ID Token 省略该字段。
+- 如果业务要求用户必须拥有某个角色才能登录，请在 `Authenticate` 中检查，拒绝时返回 `op.AuthenticationResult{}, oidc.CodeAccessDenied`。
+- 已签发的角色快照不会随权限变更自动更新。需要立即撤权时，业务系统应使相关会话失效或重新检查权限。
+
+**从 v0.0.1 升级**时，`Authenticate` 的返回类型从 `(string, error)` 改为 `(op.AuthenticationResult, error)`。无需角色时将原来的 `return userID, nil` 改为 `return op.AuthenticationResult{Subject: userID}, nil`。自定义授权码存储需要完整读写新增的 `Roles` 字段。
 
 ### 如何返回姓名和邮箱
 

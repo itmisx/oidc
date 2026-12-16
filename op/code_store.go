@@ -14,7 +14,8 @@ import (
 
 // AuthorizationCode 保存换码后签发 ID Token 所需的信息。客户端等绑定信息已包含在存储键中。
 type AuthorizationCode struct {
-	Scope     string    `json:"scope"` // 本次批准的权限，换码时原样传递给访问令牌
+	Roles     []string  `json:"roles,omitempty"` // 授权时的应用角色快照，仅用于签发 ID Token
+	Scope     string    `json:"scope"`           // 本次批准的权限，换码时原样传递给访问令牌
 	Subject   string    `json:"sub"`
 	Nonce     string    `json:"nonce"`
 	ExpiresAt time.Time `json:"expires_at"`

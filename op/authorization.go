@@ -74,7 +74,7 @@ func (p *Provider) serveAuthorization(w http.ResponseWriter, r *http.Request) {
 		fail(oidc.CodeTemporarilyUnavailable)
 		return
 	}
-	subject, err := p.authenticate(r)
+	result, err := p.authenticate(r)
 	if errors.Is(err, ErrLoginRequired) {
 		// 静默授权不能展示登录页。没有配置登录页时也交给 RP 处理。
 		if p.loginURL == nil || query.Get("prompt") == "none" {
@@ -90,7 +90,7 @@ func (p *Provider) serveAuthorization(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, login.String(), http.StatusFound)
 		return
 	}
-	if err != nil || subject == "" {
+	if err != nil || result.Subject == "" {
 		fail(oidc.CodeAccessDenied)
 		return
 	}
@@ -103,13 +103,17 @@ func (p *Provider) serveAuthorization(w http.ResponseWriter, r *http.Request) {
 	}
 	// 先持久化授权事务，再通知 RP。存储失败时不能发出无法兑换的授权码。
 	key := p.codeKey(code, client.ID, redirectURI, query.Get("code_challenge"))
-	err = p.codeStore.Save(r.Context(), key, AuthorizationCode{
-		Subject:   subject,
+	grant := AuthorizationCode{
+		Subject:   result.Subject,
 		Scope:     query.Get("scope"),
 		Nonce:     query.Get("nonce"),
 		ExpiresAt: time.Now().Add(time.Minute),
-	})
-	if err != nil {
+	}
+	// 之前已校验客户端的 Scope 白名单。只复制本次请求的角色，避免业务修改切片影响换码。
+	if slices.Contains(strings.Fields(grant.Scope), "roles") {
+		grant.Roles = slices.Clone(result.Roles)
+	}
+	if err := p.codeStore.Save(r.Context(), key, grant); err != nil {
 		fail(oidc.CodeServerError)
 		return
 	}

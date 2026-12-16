@@ -49,24 +49,29 @@ func simulateOIDC() error {
 			Clients: []op.Client{{
 				ID:            "example-web",
 				RedirectURIs:  []string{redirectURI},
-				AllowedScopes: []string{"profile", "email"},
+				AllowedScopes: []string{"profile", "email", "roles"},
 			}},
 			// Authenticate：/authorize 校验请求后，调用业务系统确认当前用户。
 			// 首次未登录，通知 SDK 跳到 LoginURL。登录后浏览器会再次访问 /authorize。
-			Authenticate: func(*http.Request) (string, error) {
+			Authenticate: func(r *http.Request) (op.AuthenticationResult, error) {
 				if !loggedIn.Load() {
 					fmt.Println("  [OP] 用户未登录，302 跳转到登录页")
-					return "", op.ErrLoginRequired
+					return op.AuthenticationResult{}, op.ErrLoginRequired
 				}
 				fmt.Println("⑦ [OP] 业务认证回调确认用户 user-001")
-				return "user-001", nil
+				// 实际业务按用户和已校验的 client_id 查询角色，避免跨应用分配权限。
+				result := op.AuthenticationResult{Subject: "user-001"}
+				if r.URL.Query().Get("client_id") == "example-web" {
+					result.Roles = []string{"order_editor"}
+				}
+				return result, nil
 			},
 
 			// 示例使用默认的单机内存存储。两个字段留空时，每个 Provider 也会各自创建一份，
 			// 进程重启后记录丢失。分布式部署需为以下两项注入共享存储（如 Redis），
 			// 并为同一 Issuer 的所有实例配置相同的持久化 SigningKey。
 
-			// CodeStore：/authorize 用 Save 保存授权记录，/token 用 Take 原子取出并删除。
+			// CodeStore：/authorize 用 Save 保存授权记录及已授权的角色快照，/token 用 Take 原子取出并删除。
 			// 授权码有效期为 60 秒，只能成功兑换一次。
 			CodeStore: op.NewMemoryCodeStore(),
 
@@ -141,7 +146,7 @@ func simulateOIDC() error {
 		digest := sha256.Sum256([]byte(verifier))
 		authorizationURL, err := client.AuthorizationURL(rp.AuthorizationRequest{
 			State: state, Nonce: nonce,
-			Scopes:              []string{"openid", "profile", "email"},
+			Scopes:              []string{"openid", "profile", "email", "roles"},
 			CodeChallenge:       base64.RawURLEncoding.EncodeToString(digest[:]),
 			CodeChallengeMethod: "S256",
 		})
@@ -204,7 +209,8 @@ func simulateOIDC() error {
 				http.Error(w, "invalid ID token", http.StatusUnauthorized)
 				return
 			}
-			fmt.Printf("⑪ [RP] 签名和声明校验通过，用户标识为 (iss=%s, sub=%s)\n", claims.Issuer, claims.Subject)
+			// 验签并核对声明后才能读取角色。未申请 roles 时此处为空。
+			fmt.Printf("⑪ [RP] 签名和声明校验通过，用户标识为 (iss=%s, sub=%s)，角色=%v\n", claims.Issuer, claims.Subject, claims.Roles)
 			fmt.Println("⑫ [RP] 使用 Access Token 请求 UserInfo，核对用户标识")
 			info, err := client.UserInfo(r.Context(), tokens.AccessToken, claims.Subject)
 			if err != nil {

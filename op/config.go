@@ -15,6 +15,14 @@ import (
 // ErrLoginRequired 由 Authenticate 返回，表示需要用户先登录，再继续授权。
 const ErrLoginRequired = oidc.CodeLoginRequired
 
+// AuthenticationResult 是业务系统对本次登录的认证结果。
+type AuthenticationResult struct {
+	Subject string // 必填，当前用户在此 Issuer 下的稳定标识
+	// Roles 仅包含当前 client_id 对应的角色。留空不会自动拒绝登录。
+	// SDK 仅在本次获准请求 roles 时将其写入 ID Token。
+	Roles []string
+}
+
 // Config 保存 OP 的对外地址，避免请求中的 Host 头改变发布的身份。
 type Config struct {
 	// Issuer 可包含部署前缀，例如 https://auth.example.com/oidc。
@@ -38,8 +46,8 @@ type Config struct {
 	// 留空时 ErrLoginRequired 会作为 login_required 回传给 RP。
 	LoginURL string
 	// Authenticate 在授权请求通过协议校验后负责确认当前用户。
-	// 未登录时返回 "", op.ErrLoginRequired。其他错误或空标识仍表示拒绝授权。
-	Authenticate func(*http.Request) (string, error)
+	// 未登录时返回 AuthenticationResult{}, op.ErrLoginRequired。其他错误或空标识仍表示拒绝授权。
+	Authenticate func(*http.Request) (AuthenticationResult, error)
 }
 
 // Client 是一个已注册的 RP。redirect_uri 必须与授权请求完全一致。

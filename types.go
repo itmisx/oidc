@@ -52,7 +52,7 @@ type UserInfo struct {
 	EmailVerified *bool `json:"email_verified,omitempty"`
 }
 
-// IDTokenClaims 表示 OpenID Connect ID Token 中的标准声明。
+// IDTokenClaims 表示 OpenID Connect ID Token 中的标准声明和扩展声明。
 //
 // 该结构体仅用于承载解析后的声明信息。
 // 将 JWT 解析为该结构体并不代表 Token 已通过签名和有效性验证。
@@ -91,6 +91,9 @@ type IDTokenClaims struct {
 	// 对应标准声明 "nonce"。
 	// 如果 RP 在认证请求中发送了 nonce，则必须验证 ID Token 中的 nonce 与其一致。
 	Nonce string `json:"nonce,omitempty"`
+
+	// Roles 是本库扩展的应用角色快照。RP 仅在 VerifyIDToken 成功后使用。
+	Roles []string `json:"roles,omitempty"`
 }
 
 // ProviderMetadata 表示 OpenID Provider 的服务发现元数据。
