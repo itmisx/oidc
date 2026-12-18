@@ -3,11 +3,13 @@ package rp
 import (
 	"context"
 	"crypto"
+	"crypto/ecdsa"
 	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"slices"
 	"strings"
 	"time"
@@ -15,7 +17,7 @@ import (
 	"github.com/itmisx/oidc"
 )
 
-// VerifyIDToken 验证授权码流程返回的 RS256 ID Token。
+// VerifyIDToken 验证授权码流程返回的 ID Token，支持 RS256 和 ES256。
 // nonce 必须取自 RP 发起本次授权时保存的登录事务。验证成功后才可使用返回的用户身份。
 func (c *Client) VerifyIDToken(ctx context.Context, raw, nonce string) (*oidc.IDTokenClaims, error) {
 	if c == nil || c.keys == nil || c.config.ClientID == "" {
@@ -44,7 +46,8 @@ func (c *Client) VerifyIDToken(ctx context.Context, raw, nonce string) (*oidc.ID
 		Critical  json.RawMessage `json:"crit"`
 		B64       json.RawMessage `json:"b64"`
 	}
-	if json.Unmarshal(header, &jose) != nil || jose.Algorithm != "RS256" || jose.Critical != nil || jose.B64 != nil {
+	if json.Unmarshal(header, &jose) != nil || jose.Critical != nil || jose.B64 != nil ||
+		(jose.Algorithm != "RS256" && jose.Algorithm != "ES256") {
 		return nil, fmt.Errorf("%w: unsupported JWS header", oidc.ErrInvalidIDToken)
 	}
 	signature, err := decode(parts[2])
@@ -58,8 +61,8 @@ func (c *Client) VerifyIDToken(ctx context.Context, raw, nonce string) (*oidc.ID
 
 	// JWS 签名覆盖原始的 header.payload。重新序列化 JSON 可能改变字节顺序。
 	digest := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
-	if rsa.VerifyPKCS1v15(key, crypto.SHA256, digest[:], signature) != nil {
-		return nil, fmt.Errorf("%w: signature verification failed", oidc.ErrInvalidIDToken)
+	if err := verifySignature(key, jose.Algorithm, digest[:], signature); err != nil {
+		return nil, err
 	}
 	payload, err := decode(parts[1])
 	if err != nil {
@@ -73,6 +76,32 @@ func (c *Client) VerifyIDToken(ctx context.Context, raw, nonce string) (*oidc.ID
 		return nil, err
 	}
 	return claims, nil
+}
+
+// verifySignature 要求令牌声明的算法与公钥类型一致，
+// 否则攻击者可以改写 alg，诱导 RP 用另一种算法解释同一把公钥。
+func verifySignature(key crypto.PublicKey, algorithm string, digest, signature []byte) error {
+	invalid := fmt.Errorf("%w: signature verification failed", oidc.ErrInvalidIDToken)
+	switch key := key.(type) {
+	case *rsa.PublicKey:
+		if algorithm != "RS256" || rsa.VerifyPKCS1v15(key, crypto.SHA256, digest, signature) != nil {
+			return invalid
+		}
+	case *ecdsa.PublicKey:
+		// JWS 的 ES256 签名是两个定长大端整数拼接，不接受 ASN.1 编码。
+		size := (key.Curve.Params().BitSize + 7) / 8
+		if algorithm != "ES256" || len(signature) != 2*size {
+			return invalid
+		}
+		r := new(big.Int).SetBytes(signature[:size])
+		s := new(big.Int).SetBytes(signature[size:])
+		if !ecdsa.Verify(key, digest, r, s) {
+			return invalid
+		}
+	default:
+		return invalid
+	}
+	return nil
 }
 
 // JWT 允许 aud 是单个字符串或字符串数组，对外统一返回 []string。

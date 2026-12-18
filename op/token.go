@@ -3,6 +3,7 @@ package op
 import (
 	"context"
 	"crypto"
+	"crypto/ecdsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -10,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"mime"
 	"net/http"
 	"net/url"
@@ -183,15 +185,35 @@ func (p *Provider) signIDToken(claims oidc.IDTokenClaims) (string, error) {
 	}
 	encode := base64.RawURLEncoding.EncodeToString
 	// kid 让 RP 在同一签发方的公钥集合里选出对应的验签公钥。
-	header, err := json.Marshal(map[string]string{"alg": "RS256", "typ": "JWT", "kid": p.keyID})
+	header, err := json.Marshal(map[string]string{"alg": p.algorithm, "typ": "JWT", "kid": p.keyID})
 	if err != nil {
 		return "", err
 	}
 	input := encode(header) + "." + encode(payload)
 	digest := sha256.Sum256([]byte(input))
-	signature, err := rsa.SignPKCS1v15(rand.Reader, p.signingKey, crypto.SHA256, digest[:])
+	signature, err := p.sign(digest[:])
 	if err != nil {
 		return "", err
 	}
 	return input + "." + encode(signature), nil
+}
+
+// sign 按 JWA 规定编码签名。RS256 和 ES256 都以 SHA-256 作摘要，
+// 但 ES256 要求输出定长的 r‖s，而不是 crypto.Signer 默认的 ASN.1 编码。
+func (p *Provider) sign(digest []byte) ([]byte, error) {
+	switch key := p.signingKey.(type) {
+	case *rsa.PrivateKey:
+		return rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, digest)
+	case *ecdsa.PrivateKey:
+		r, s, err := ecdsa.Sign(rand.Reader, key, digest)
+		if err != nil {
+			return nil, err
+		}
+		size := (key.Curve.Params().BitSize + 7) / 8
+		signature := make([]byte, 2*size)
+		r.FillBytes(signature[:size])
+		s.FillBytes(signature[size:])
+		return signature, nil
+	}
+	return nil, fmt.Errorf("oidc: unsupported signing key type %T", p.signingKey)
 }

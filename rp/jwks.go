@@ -2,6 +2,9 @@ package rp
 
 import (
 	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
@@ -18,7 +21,7 @@ import (
 // 每个 Client 只缓存自己信任的签发方的密钥，避免不同 OP 的同名 kid 相互覆盖。
 type keyCache struct {
 	gate        chan struct{}
-	keys        map[string]*rsa.PublicKey
+	keys        map[string]crypto.PublicKey
 	expires     time.Time
 	nextRefresh time.Time
 }
@@ -27,7 +30,7 @@ func newKeyCache() *keyCache {
 	return &keyCache{gate: make(chan struct{}, 1)}
 }
 
-func (c *Client) verificationKey(ctx context.Context, kid string) (*rsa.PublicKey, error) {
+func (c *Client) verificationKey(ctx context.Context, kid string) (crypto.PublicKey, error) {
 	cache := c.keys
 	// 同一时刻只允许一个请求更新缓存，等待中的调用仍可通过上下文取消。
 	select {
@@ -65,7 +68,7 @@ func (c *Client) verificationKey(ctx context.Context, kid string) (*rsa.PublicKe
 }
 
 // 兼容没有 kid 的旧令牌，此时必须只有一把可用的验签公钥。
-func selectKey(keys map[string]*rsa.PublicKey, kid string) *rsa.PublicKey {
+func selectKey(keys map[string]crypto.PublicKey, kid string) crypto.PublicKey {
 	if kid != "" {
 		return keys[kid]
 	}
@@ -77,7 +80,7 @@ func selectKey(keys map[string]*rsa.PublicKey, kid string) *rsa.PublicKey {
 	return nil
 }
 
-func (c *Client) fetchKeys(ctx context.Context) (map[string]*rsa.PublicKey, error) {
+func (c *Client) fetchKeys(ctx context.Context) (map[string]crypto.PublicKey, error) {
 	// 只从已经校验过的 Discovery 地址取公钥，不信任 JWT 头部提供的地址。
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.metadata.JWKSURI, nil)
 	if err != nil {
@@ -101,14 +104,13 @@ func (c *Client) fetchKeys(ctx context.Context) (map[string]*rsa.PublicKey, erro
 	if len(body) > maxSize || json.Unmarshal(body, &set) != nil {
 		return nil, fmt.Errorf("oidc: invalid JWKS document")
 	}
-	keys := make(map[string]*rsa.PublicKey)
+	keys := make(map[string]crypto.PublicKey)
 	for _, jwk := range set.Keys {
-		if jwk.KeyType != "RSA" || (jwk.Use != "" && jwk.Use != "sig") ||
-			(jwk.Algorithm != "" && jwk.Algorithm != "RS256") ||
+		if (jwk.Use != "" && jwk.Use != "sig") ||
 			(jwk.KeyOps != nil && !slices.Contains(jwk.KeyOps, "verify")) {
 			continue
 		}
-		key := rsaPublicKey(jwk)
+		key := publicKey(jwk)
 		if key == nil {
 			continue
 		}
@@ -118,9 +120,31 @@ func (c *Client) fetchKeys(ctx context.Context) (map[string]*rsa.PublicKey, erro
 		keys[jwk.KeyID] = key
 	}
 	if len(keys) == 0 {
-		return nil, fmt.Errorf("%w: no usable RS256 key", oidc.ErrInvalidIDToken)
+		return nil, fmt.Errorf("%w: no usable RS256 or ES256 key", oidc.ErrInvalidIDToken)
 	}
 	return keys, nil
+}
+
+// publicKey 只接受本 SDK 能验签的公钥，JWKS 中的其他密钥按未知处理。
+// 返回类型化的 nil 会让调用方的接口判空失效，因此逐个分支返回。
+func publicKey(jwk oidc.JSONWebKey) crypto.PublicKey {
+	switch jwk.KeyType {
+	case "RSA":
+		if jwk.Algorithm != "" && jwk.Algorithm != "RS256" {
+			return nil
+		}
+		if key := rsaPublicKey(jwk); key != nil {
+			return key
+		}
+	case "EC":
+		if jwk.Algorithm != "" && jwk.Algorithm != "ES256" {
+			return nil
+		}
+		if key := ecPublicKey(jwk); key != nil {
+			return key
+		}
+	}
+	return nil
 }
 
 // n、e 是大端无符号整数。RS256 要求模数至少 2048 位。
@@ -140,4 +164,31 @@ func rsaPublicKey(jwk oidc.JSONWebKey) *rsa.PublicKey {
 		return nil
 	}
 	return &rsa.PublicKey{N: n, E: int(e)}
+}
+
+// x、y 是定长的大端坐标，ES256 固定使用 P-256，各 32 字节。
+func ecPublicKey(jwk oidc.JSONWebKey) *ecdsa.PublicKey {
+	if jwk.Curve != "P-256" {
+		return nil
+	}
+	const size = 32
+	decode := base64.RawURLEncoding.Strict().DecodeString
+	x, err := decode(jwk.X)
+	if err != nil || len(x) != size {
+		return nil
+	}
+	y, err := decode(jwk.Y)
+	if err != nil || len(y) != size {
+		return nil
+	}
+	key := &ecdsa.PublicKey{
+		Curve: elliptic.P256(),
+		X:     new(big.Int).SetBytes(x),
+		Y:     new(big.Int).SetBytes(y),
+	}
+	// 曲线外的坐标会让验签结果失去意义，ECDH 顺带拒绝无穷远点。
+	if _, err := key.ECDH(); err != nil {
+		return nil
+	}
+	return key
 }

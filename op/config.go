@@ -3,7 +3,7 @@ package op
 import (
 	"cmp"
 	"context"
-	"crypto/rsa"
+	"crypto"
 	"fmt"
 	"net/http"
 	"path"
@@ -38,9 +38,10 @@ type Config struct {
 	AccessTokenStore AccessTokenStore
 	// UserInfo 根据已验证的授权记录查询资料。未配置时只返回 sub。
 	UserInfo func(context.Context, AccessGrant) (oidc.UserInfo, error)
-	// SigningKey 用于 RS256 签名。留空时生成当前实例专用的临时密钥。
-	// 同一 Issuer 的所有实例应加载相同的持久化密钥，确保 JWKS 与签名匹配。
-	SigningKey *rsa.PrivateKey
+	// SigningKey 是 ID Token 的签名私钥，必填，支持 *rsa.PrivateKey（RS256，至少 2048 位）
+	// 和 *ecdsa.PrivateKey（ES256，仅 P-256）。密钥类型决定签名算法和 Discovery 声明。
+	// 由业务系统持久化后传入，同一 Issuer 的所有实例必须加载相同的密钥，确保 JWKS 与签名匹配。
+	SigningKey crypto.Signer
 	// LoginURL 是业务登录页的完整 HTTPS 地址，可与 Issuer 跨域。
 	// SDK 会追加 return_url，登录成功后由业务校验并跳回原授权端点。
 	// 留空时 ErrLoginRequired 会作为 login_required 回传给 RP。

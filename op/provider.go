@@ -2,8 +2,7 @@ package op
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/rsa"
+	"crypto"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -17,7 +16,8 @@ import (
 // Provider 保存已解析的路由和启动时生成的服务发现文档。
 type Provider struct {
 	issuer       string
-	signingKey   *rsa.PrivateKey
+	signingKey   crypto.Signer
+	algorithm    string
 	keyID        string
 	jwks         []byte
 	accessTokens AccessTokenStore
@@ -49,6 +49,16 @@ func NewProvider(config Config) (*Provider, error) {
 			return nil, fmt.Errorf("%w: invalid login URL query or reserved return_url", oidc.ErrInvalidRequest)
 		}
 	}
+	// 签名算法由密钥类型决定，Discovery 必须声明实际使用的算法。
+	key := config.SigningKey
+	if err := validateSigningKey(key); err != nil {
+		return nil, err
+	}
+	algorithm, keyID, jwks, err := publicKeySet(key.Public())
+	if err != nil {
+		return nil, err
+	}
+
 	// 路由已包含 Issuer 的路径前缀，只需补上协议和主机名。
 	metadata := oidc.ProviderMetadata{
 		Issuer:                            config.Issuer,
@@ -58,7 +68,7 @@ func NewProvider(config Config) (*Provider, error) {
 		ResponseTypesSupported:            []string{"code"},
 		GrantTypesSupported:               []string{"authorization_code"},
 		SubjectTypesSupported:             []string{"public"},
-		IDTokenSigningAlgValuesSupported:  []string{"RS256"},
+		IDTokenSigningAlgValuesSupported:  []string{algorithm},
 		ScopesSupported:                   []string{"openid"},
 		TokenEndpointAuthMethodsSupported: []string{"none", "client_secret_basic"},
 		CodeChallengeMethodsSupported:     []string{"S256"},
@@ -111,29 +121,17 @@ func NewProvider(config Config) (*Provider, error) {
 	if err != nil {
 		return nil, fmt.Errorf("oidc: encode provider metadata: %w", err)
 	}
-	key := config.SigningKey
-	if key == nil {
-		key, err = rsa.GenerateKey(rand.Reader, 2048)
-		if err != nil {
-			return nil, fmt.Errorf("oidc: generate signing key: %w", err)
-		}
-	} else if key.N == nil || key.N.BitLen() < 2048 || key.Validate() != nil {
-		return nil, fmt.Errorf("oidc: invalid RSA signing key (minimum 2048 bits)")
-	}
 	if config.CodeStore == nil {
 		config.CodeStore = NewMemoryCodeStore()
 	}
 	if config.AccessTokenStore == nil {
 		config.AccessTokenStore = NewMemoryAccessTokenStore()
 	}
-	keyID, jwks, err := publicKeySet(&key.PublicKey)
-	if err != nil {
-		return nil, err
-	}
 	provider := &Provider{
 		loginURL:     loginURL,
 		accessTokens: config.AccessTokenStore,
 		userInfo:     config.UserInfo,
+		algorithm:    algorithm,
 		keyID:        keyID,
 		jwks:         jwks,
 		codeStore:    config.CodeStore,

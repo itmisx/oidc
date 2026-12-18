@@ -52,9 +52,11 @@ func (m *ProviderMetadata) Validate(issuer string) error {
 	if !slices.Contains(m.SubjectTypesSupported, "public") && !slices.Contains(m.SubjectTypesSupported, "pairwise") {
 		return fmt.Errorf("%w: expected public or pairwise subject type", ErrUnsupported)
 	}
-	// OIDC 要求 OP 支持 RS256。实际验签时仍需单独检查令牌的算法和签名。
-	if !slices.Contains(m.IDTokenSigningAlgValuesSupported, "RS256") {
-		return fmt.Errorf("%w: missing RS256 signing capability", ErrUnsupported)
+	// OIDC 要求 OP 支持 RS256，但只签发 ES256 的部署同样常见，
+	// 因此只要求至少声明一种本 SDK 能验签的算法。实际验签时仍需单独检查令牌的算法和签名。
+	if !slices.Contains(m.IDTokenSigningAlgValuesSupported, "RS256") &&
+		!slices.Contains(m.IDTokenSigningAlgValuesSupported, "ES256") {
+		return fmt.Errorf("%w: missing RS256 or ES256 signing capability", ErrUnsupported)
 	}
 	if m.ScopesSupported != nil && !slices.Contains(m.ScopesSupported, "openid") {
 		return fmt.Errorf("%w: missing openid scope", ErrUnsupported)

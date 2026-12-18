@@ -3,6 +3,8 @@ package main
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -42,10 +44,19 @@ func simulateOIDC() error {
 
 	go func() {
 		fmt.Println("① [OP] 初始化身份提供方，Issuer =", issuer)
+		// 签名密钥必须由业务系统提供。示例每次运行临时生成，真实部署从持久化存储加载，
+		// 并让同一 Issuer 的所有实例使用同一把密钥。换成 rsa.GenerateKey(rand.Reader, 2048)
+		// 即可改用 RS256，签名算法由密钥类型决定。
+		signingKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			opReady <- fmt.Errorf("生成签名密钥失败：%w", err)
+			return
+		}
 		// 业务系统预先注册 RP，并提供自己的用户认证逻辑。
 		provider, err := op.NewProvider(op.Config{
-			Issuer:   issuer,
-			LoginURL: server.URL + "/login",
+			Issuer:     issuer,
+			SigningKey: signingKey,
+			LoginURL:   server.URL + "/login",
 			Clients: []op.Client{{
 				ID:            "example-web",
 				RedirectURIs:  []string{redirectURI},
@@ -96,7 +107,7 @@ func simulateOIDC() error {
 			return
 		}
 
-		// 所有协议端点由同一个 Provider 处理，使用 SDK 自动生成的临时签名密钥。
+		// 所有协议端点由同一个 Provider 处理，ID Token 使用上面的 P-256 密钥按 ES256 签名。
 		fmt.Println("② [OP] 注册协议路由")
 		for _, route := range provider.Routes() {
 			fmt.Printf("  [OP] 注册 %s %s\n", route.Method, route.Path)

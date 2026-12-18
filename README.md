@@ -2,7 +2,7 @@
 
 用 Go 实现 OpenID Connect 授权码流程。既可以给业务系统接入单点登录，也可以用已有的用户系统搭建身份提供方。
 
-**Go 1.24.4+** · **仅依赖标准库** · **授权码 + PKCE（S256）** · **RS256 签名**
+**Go 1.24.4+** · **仅依赖标准库** · **授权码 + PKCE（S256）** · **RS256 / ES256 签名**
 
 [运行示例](#运行示例) · [看懂登录流程](#看懂登录流程) · [接入业务系统](#接入业务系统) · [搭建认证中心](#搭建认证中心) · [常见问题](#常见问题)
 
@@ -202,13 +202,29 @@ func finishLogin(ctx context.Context, client *rp.Client, code, verifier, nonce s
 
 > [!IMPORTANT]
 > **默认存储仅适用于单机单实例。** 即使省略 `CodeStore` 和 `AccessTokenStore`，每个 Provider 也会创建独立的内存存储，进程重启后记录丢失。
-> 分布式部署时，同一 Issuer 的所有实例须接入同一套共享存储（例如 Redis），并配置相同的持久化 `SigningKey`。
+> 分布式部署时，同一 Issuer 的所有实例须接入同一套共享存储（例如 Redis），并加载同一把持久化的 `SigningKey`。
+
+`SigningKey` 必填，SDK 不会生成临时密钥。密钥类型决定签名算法，Discovery 的 `id_token_signing_alg_values_supported` 声明实际使用的算法：
+
+| `SigningKey` 类型 | 算法 | 要求 |
+| --- | --- | --- |
+| `*rsa.PrivateKey` | RS256 | 至少 2048 位 |
+| `*ecdsa.PrivateKey` | ES256 | 仅支持 P-256 曲线 |
+
+```go
+// 生产环境从持久化存储加载，同一 Issuer 的所有实例使用同一把密钥。
+key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+provider, err := op.NewProvider(op.Config{SigningKey: key, Issuer: "https://auth.example.com/oidc"})
+```
+
+RP 侧无需配置，`VerifyIDToken` 按 JWKS 中的公钥类型验签，并要求令牌头部的 `alg` 与公钥类型一致。
 
 下面的 Gin 示例注册上文的订单系统。业务系统提供两个函数，`currentUser` 确认谁已登录，`lookupUser` 根据用户标识查询资料。两个存储分别负责保存授权码和访问令牌对应的记录。
 
 ```go
 import (
     "context"
+    "crypto"
     "net/http"
 
     "github.com/gin-gonic/gin"
@@ -218,11 +234,14 @@ import (
 
 func registerOIDC(
     r gin.IRoutes,
+    signingKey crypto.Signer,
     currentUser func(*http.Request) (op.AuthenticationResult, error),
     lookupUser func(context.Context, string) (oidc.UserInfo, error),
 ) error {
     provider, err := op.NewProvider(op.Config{
         Issuer: "https://auth.example.com/oidc",
+        // 必填，从持久化存储加载的 RSA（RS256）或 P-256（ES256）私钥。
+        SigningKey: signingKey,
         Clients: []op.Client{{
             ID:            "order-web",
             RedirectURIs:  []string{"https://order.example.com/callback"},
@@ -291,7 +310,7 @@ for _, route := range provider.Routes() {
 | GET | `/oidc/.well-known/openid-configuration` | 发布 Discovery 文档 |
 | GET | `/oidc/authorize` | 确认用户并返回授权码 |
 | POST | `/oidc/token` | 兑换令牌 |
-| GET | `/oidc/jwks` | 发布 RSA 验签公钥 |
+| GET | `/oidc/jwks` | 发布验签公钥（RSA 或 EC） |
 | GET、POST | `/oidc/userinfo` | 根据访问令牌返回用户资料 |
 
 可以在 `op.Config` 中设置 `Endpoints: op.Endpoints{Token: "/access_token"}`。实际路由和 Discovery 中的地址都会使用 `/oidc/access_token`，前缀只填写在 Issuer 中。
@@ -352,11 +371,11 @@ return op.AuthenticationResult{
 | --- | --- | --- |
 | A 签发授权码，B 处理换码 | B 查不到授权码，返回 `invalid_grant` | 实现共享的 [CodeStore](op/code_store.go)，保证 `Take` 原子取出并删除 |
 | A 签发访问令牌，B 处理 UserInfo | B 查不到授权记录，返回 HTTP 401 `invalid_token` | 实现共享的 [AccessTokenStore](op/access_token_store.go)，按 `ExpiresAt` 设置过期时间 |
-| A 签发 ID Token，B 提供 JWKS | 两个实例各自生成临时密钥，RP 找不到匹配的公钥 | 在所有实例加载同一把持久化签名密钥，并保持客户端注册配置一致 |
+| A 签发 ID Token，B 提供 JWKS | 两个实例加载了不同的密钥，RP 找不到匹配的公钥 | 在所有实例加载同一把持久化签名密钥，并保持客户端注册配置一致 |
 
 **目前支持哪些流程？**
 
-当前实现聚焦授权码流程、S256 PKCE、RS256 签名和 JSON UserInfo。刷新令牌、统一登出和动态客户端注册尚未实现。
+当前实现聚焦授权码流程、S256 PKCE、RS256 与 ES256 签名和 JSON UserInfo。刷新令牌、统一登出和动态客户端注册尚未实现。
 
 ---
 
